@@ -1,0 +1,55 @@
+#!/bin/bash
+# Send text or an image to the other Mac's logged-in desktop session.
+set -euo pipefail
+fail() { echo "clip: $1" >&2; exit 1; }
+[ $# -le 1 ] || fail "use clip [DEVICE]"
+source "$(dirname "$0")/../lib/machine.sh"
+device="${1-$PEER_TARGET}"
+[ -n "$device" ] || fail "set up the other Mac first or specify a device"
+DEV="$(setup_resolve "$device")"
+
+TMP="$(mktemp /tmp/clip-out.XXXXXXXX)"
+trap 'rm -f "$TMP"' EXIT
+
+# Image first: export PNG directly or convert TIFF.
+if osascript -l JavaScript -e '
+ObjC.import("AppKit");
+const pb = $.NSPasteboard.generalPasteboard;
+let d = pb.dataForType("public.png");
+if (d.isNil()) {
+  const t = pb.dataForType("public.tiff");
+  if (t.isNil()) throw "no image on clipboard";
+  const rep = $.NSBitmapImageRep.imageRepWithData(t);
+  d = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+}
+d.writeToFileAtomically("'"$TMP"'", true);
+' >/dev/null 2>&1 && [ -s "$TMP" ]; then
+  kind=image
+  command="$(cat <<'REMOTE'
+set -e
+tmp=$(mktemp /tmp/clip-in.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+osascript -l JavaScript -e '
+ObjC.import("AppKit");
+function run(args) {
+  const pb = $.NSPasteboard.generalPasteboard;
+  const img = $.NSImage.alloc.initWithContentsOfFile(args[0]);
+  if (img.isNil()) throw "could not read image";
+  pb.clearContents;
+  if (!pb.writeObjects($.NSArray.arrayWithObject(img))) throw "pasteboard write failed";
+}' "$tmp" >/dev/null
+REMOTE
+)"
+else
+  kind=text
+  pbpaste > "$TMP" 2>/dev/null && [ -s "$TMP" ] || fail "copy some text or an image first"
+  if LC_ALL=C grep -aEq -- '-----BEGIN [A-Z0-9 ]*KEY( BLOCK)?-----|---- BEGIN SSH[2] PUBLIC KEY ----|^(ssh-|ecdsa-|sk-ssh-)[^ ]+ AAAA' "$TMP"; then
+    fail "cannot copy key material"
+  elif [ "$?" != 1 ]; then
+    fail "cannot read clipboard"
+  fi
+  command=pbcopy
+fi
+setup_ssh "$DEV" "$command" < "$TMP" 2>/dev/null || fail "check that the other Mac is reachable and signed in"
+echo "Copied $kind to the other Mac."

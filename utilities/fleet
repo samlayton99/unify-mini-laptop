@@ -1,0 +1,53 @@
+#!/bin/bash
+# Resources plus dated evidence. --local never contacts a peer.
+set -u
+
+probe() {
+  local cores load total level free swap disk
+  cores=$(sysctl -n hw.ncpu)
+  load=$(sysctl -n vm.loadavg | awk '{print $2}')
+  total=$(sysctl -n hw.memsize | awk '{printf "%.0fG",$1/1073741824}')
+  case "$(sysctl -n kern.memorystatus_vm_pressure_level)" in
+    1) level=OK ;; 2) level=WARN ;; 4) level=CRIT ;; *) level="?" ;;
+  esac
+  free=$(memory_pressure | awk '/percentage/ {print $5}')
+  swap=$(sysctl -n vm.swapusage | awk '{printf "%.1f/%.1fG", $6/1024, $3/1024}')
+  disk=$(df -h "$HOME" | awk 'NR==2 {print $4" / "$2}')
+  printf '%-8s load %s/%s | ram %s %s free, swap %s | %s | disk free %s\n' \
+    "$1" "${load:-?}" "${cores:-?}" "$level" "${free:-?}" "${swap:-?}" "${total:-?}" "${disk:-?}"
+} 2>/dev/null
+
+mini_status() {
+  local session=false scheduler=false free
+  command -v tmux >/dev/null 2>&1 && session=true
+  launchctl print "gui/$(id -u)" >/dev/null 2>&1 && scheduler=true
+  free=$(df -k "$HOME" | awk 'NR==2 { print int($4/1048576) }')
+  [[ "$free" =~ ^[0-9]+$ ]] || return 1
+  printf '{"ready":true,"version":"0.1.0","session_available":%s,"scheduled_jobs_available":%s,"free_gib":%s}\n' "$session" "$scheduler" "$free"
+}
+
+if [ "${1:-}" = --probe ]; then probe mini; exit 0; fi
+source "$(dirname "$0")/../lib/machine.sh" || exit 2
+if [ "${1:-}" = --json ]; then
+  if [ "$THIS_DEVICE" = "$HOME_DEVICE" ]; then mini_status
+  else setup_ssh "$PRIMARY_TARGET" '"$HOME/.local/share/unify-mini-laptop/current/utilities/fleet" --json' 2>/dev/null; fi
+  exit "$?"
+fi
+probe "$THIS_DEVICE"
+if [ "$THIS_DEVICE" != "$HOME_DEVICE" ]; then
+  if [ "${1:-}" != --local ]; then
+    if ! setup_ssh "$PRIMARY_TARGET" 'bash -s -- --probe' < "$0" 2>/dev/null; then
+      echo 'mini     unavailable. Check power and private access.'
+      exit 1
+    fi
+  fi
+  if [ -f "$SETUP_PRIVATE/sync.status" ] && [ ! -L "$SETUP_PRIVATE/sync.status" ]; then
+    read -r state stamp < "$SETUP_PRIVATE/sync.status"
+    case "$state" in ok|blocked|offline) ;; *) state=unknown ;; esac
+    if [[ "$stamp" =~ ^[0-9]{1,12}$ ]]; then
+      age=$(( ($(date +%s) - stamp) / 60 ))
+      if (( age > 60 || age < 0 )); then state="stale (last: $state)"; fi
+      echo "Settings: $state, $age minutes ago"
+    fi
+  else echo 'Settings: no sync recorded'; fi
+fi

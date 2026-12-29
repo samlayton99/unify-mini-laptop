@@ -1,0 +1,8 @@
+#!/bin/bash
+# Relative paths resolve against the privately configured remote base.
+set -euo pipefail
+source "$(dirname "$0")/../lib/machine.sh"
+setup_require PRIMARY_TARGET
+P="${1:-Documents}"
+case "$P" in /*) ;; *) setup_require REMOTE_ROOT; P="$REMOTE_ROOT/$P" ;; esac
+exec cursor --folder-uri "vscode-remote://ssh-remote+${PRIMARY_TARGET}${P}"

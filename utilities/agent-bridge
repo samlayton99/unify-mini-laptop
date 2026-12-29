@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Opt-in MCP stdio adapter. runon checks job permissions at execution time."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve()
+LEGACY = "2025-11-25"
+CURRENT = "2026-07-28"
+PREFIX = "io.modelcontextprotocol/"
+INFO = {"name": "unify", "version": "0.1.0"}
+CAPABILITIES = {"tools": {}}
+NAME = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}"
+MAX_LINE = 65536
+STATES = {"idle", "queued", "running", "succeeded", "failed", "interrupted"}
+
+
+def _tool(name, description, properties=None):
+    return {
+        "name": name, "description": description,
+        "inputSchema": {"type": "object", "properties": properties or {},
+                        "required": list(properties or {}), "additionalProperties": False},
+        "annotations": {"readOnlyHint": properties is None},
+    }
+
+
+TOOLS = [
+    _tool("unify_status", "Check service readiness, capabilities and free space."),
+    _tool("unify_jobs", "List jobs, state, schedule (daily time or every N minutes) and MCP permissions."),
+    _tool("unify_trigger", "Request one run of a server-approved job by name.",
+          {"name": {"type": "string", "pattern": f"^{NAME}$"}}),
+]
+
+
+def _job(record):
+    if not re.fullmatch(NAME, record["name"]) or record["status"] not in STATES:
+        raise ValueError
+    summary = {"name": record["name"], "status": record["status"]}
+    for key in ("paused", "allow_mcp"):
+        if type(record.get(key)) is bool:
+            summary[key] = record[key]
+    if type(record.get("every")) is int:
+        summary["every"] = record["every"]
+    for key, pattern in (("daily", r"[0-9]{2}:[0-9]{2}"), ("id", r"j[0-9-]+"), ("last_id", r"j[0-9-]+")):
+        value = record.get(key)
+        if isinstance(value, str) and re.fullmatch(pattern, value):
+            summary[key] = value
+    return summary
+
+
+def _summary(op, data):
+    if op == "status":
+        result = {key: data[key] for key in ("ready", "session_available", "scheduled_jobs_available")
+                  if type(data.get(key)) is bool}
+        if type(data.get("free_gib")) is int:
+            result["free_gib"] = data["free_gib"]
+        if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", data.get("version", "")):
+            result["version"] = data["version"]
+        if "ready" not in result:
+            raise ValueError
+        return result
+    if op == "jobs":
+        return {"jobs": [_job(job) for job in data["jobs"]]}
+    return _job(data)
+
+
+def _workflow(request):
+    commands = {"status": ["fleet", "--json"], "jobs": ["runon", "list", "--json"]}
+    if request["op"] == "trigger":
+        args = ["runon", "trigger", request["name"]]
+    else:
+        args = commands[request["op"]]
+    # Do not inherit shell startup scripts, injected search paths or setup overrides.
+    env = {k: os.environ[k] for k in ("HOME", "USER", "SSH_AUTH_SOCK", "TMPDIR") if k in os.environ}
+    env.update(PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+               UNIFY_DIR=str(HERE.parent.parent), LANG="en_US.UTF-8")
+    result = subprocess.run([HERE.with_name(args[0]), *args[1:]], timeout=30, check=True,
+                            cwd=HERE.parent.parent, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return json.loads(result.stdout)
+
+
+def _content(text, failed=False):
+    return {"content": [{"type": "text", "text": text}], "isError": failed}
+
+
+def _invoke(call, params):
+    tool = params.get("name")
+    args = params.get("arguments", {})
+    if (tool not in [item["name"] for item in TOOLS] or not isinstance(args, dict)
+            or params.keys() - {"name", "arguments", "_meta"}):
+        return None
+    op = tool.removeprefix("unify_")
+    request = {"op": op}
+    if op == "trigger":
+        name = args.get("name")
+        if set(args) != {"name"} or not isinstance(name, str) or not re.fullmatch(NAME, name):
+            return _content("Supply only a valid job name.", True)
+        request["name"] = name
+    elif args:
+        return _content("This tool takes no arguments.", True)
+    try:
+        return _content(json.dumps(_summary(op, call(request))))
+    except Exception:
+        # Exceptions and service replies can contain commands, paths or logs.
+        return _content("Request unavailable or denied. Check service and job permissions.", True)
+
+
+def _error(code, message, **details):
+    return {"error": {"code": code, "message": message, **details}}
+
+
+class _Session:
+    def __init__(self, call):
+        self.call = call
+        self.legacy = "new"
+
+    def dispatch(self, msg):
+        invalid = _error(-32602, "Invalid params")
+        method, params = msg.get("method"), msg.get("params", {})
+        if (msg.get("jsonrpc") != "2.0" or not isinstance(method, str)
+                or "error" in msg or "result" in msg):
+            return _error(-32600, "Invalid request")
+        if "id" not in msg:
+            if method == "notifications/initialized" and self.legacy == "waiting" and isinstance(params, dict):
+                self.legacy = "ready"
+            return None  # Notifications never invoke tools.
+        if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
+            return invalid
+        meta = params.get("_meta", {})
+        modern = PREFIX + "protocolVersion" in meta or PREFIX + "clientCapabilities" in meta
+        if modern:
+            version = meta.get(PREFIX + "protocolVersion")
+            if not isinstance(version, str) or not isinstance(meta.get(PREFIX + "clientCapabilities"), dict):
+                return invalid
+            if version != CURRENT:
+                return _error(-32022, "Unsupported protocol version",
+                              data={"supported": [CURRENT, LEGACY], "requested": version})
+        elif method == "initialize":
+            info = params.get("clientInfo")
+            if (self.legacy != "new" or not isinstance(params.get("protocolVersion"), str)
+                    or not isinstance(params.get("capabilities"), dict) or not isinstance(info, dict)
+                    or not all(isinstance(info.get(k), str) for k in ("name", "version"))):
+                return invalid
+            self.legacy = "waiting"
+            return {"result": {"protocolVersion": LEGACY, "capabilities": CAPABILITIES, "serverInfo": INFO}}
+        elif method != "ping" and self.legacy != "ready":
+            return invalid
+
+        if modern and method == "server/discover":
+            result = {"supportedVersions": [CURRENT, LEGACY], "capabilities": CAPABILITIES}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            if params.get("cursor") is not None:
+                return invalid
+            result = {"tools": TOOLS}
+        elif method == "tools/call":
+            result = _invoke(self.call, params)
+            if result is None:
+                return invalid
+        else:
+            return _error(-32601, "Method not found")
+        if modern:
+            result.update(resultType="complete", _meta={PREFIX + "serverInfo": INFO})
+        return {"result": result}
+
+
+def _object(pairs):
+    # Reject ambiguous requests, e.g. a second name changing the job to run.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
+def _invalid_number(_):
+    raise ValueError
+
+
+def serve(call):
+    """Read one UTF-8 request per line until EOF. Never open a listener."""
+    session = _Session(call)
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    newline = b"\n" if stream is not sys.stdin else "\n"
+    while line := stream.readline(MAX_LINE + 1):
+        identifier = None
+        try:
+            if len(line) > MAX_LINE:
+                while line and not line.endswith(newline):
+                    line = stream.readline(MAX_LINE + 1)
+                raise ValueError
+            msg = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line,
+                             object_pairs_hook=_object, parse_constant=_invalid_number)
+            if not isinstance(msg, dict) or type(msg.get("id", "")) not in (int, str):
+                reply = _error(-32600, "Invalid request")
+            else:
+                identifier = msg.get("id")
+                reply = session.dispatch(msg)
+        except (ValueError, RecursionError):
+            reply = _error(-32700, "Parse error")
+        if reply is not None:
+            print(json.dumps({"jsonrpc": "2.0", "id": identifier, **reply}), flush=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--config"]:
+        local = {"command": sys.executable, "args": ["-I", "-B", str(HERE)]}
+        print(json.dumps({"mcpServers": {"unify": local}}, indent=2))
+    elif len(sys.argv) == 1:
+        serve(_workflow)
+    else:
+        sys.exit("Usage: agent-bridge [--config]")

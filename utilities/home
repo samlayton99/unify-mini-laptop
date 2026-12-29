@@ -1,0 +1,59 @@
+#!/bin/bash
+# home [session]  — one step to a terminal on the home device.
+#   home           -> create or resume the persistent session `main`
+#   home <name>    -> create-or-attach an independent session (independent view:
+#                     clients on the SAME session always mirror the same window)
+#   home ls        -> list sessions on the home device
+#   home kill <name> -> end a session and everything running in it (main refused, exit its shells instead)
+# Sessions survive a laptop disconnect. Restart work after a mini reboot.
+#   from any other machine:  attach using the existing private connection
+#   on the home device:      attach locally
+set -euo pipefail
+
+S="${1:-main}"
+source "$(dirname "$0")/../lib/machine.sh" || exit 2
+setup_require HOME_DEVICE || exit 2
+ON_HOME=0
+[ -n "$HOME_DEVICE" ] && [ "$THIS_DEVICE" = "$HOME_DEVICE" ] && ON_HOME=1
+[ "$ON_HOME" = 1 ] || setup_require PRIMARY_TARGET
+remote_path='export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; '
+valid_session() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "home: use letters, digits, underscores or hyphens for a session name"; return 1; }
+}
+
+if [ "$S" = "kill" ]; then
+  T="${2:-}"
+  [ -n "$T" ] || { echo "usage: home kill <session>   (home ls to see them)"; exit 1; }
+  valid_session "$T"
+  if [ "$T" = "main" ]; then
+    echo "home: 'main' is protected. Type exit inside it instead."
+    exit 1
+  fi
+  if [ "$ON_HOME" = 1 ]; then
+    tmux kill-session -t "=$T" || exit $?
+  else
+    setup_ssh "$PRIMARY_TARGET" "$remote_path tmux kill-session -t '=$T'" || exit $?
+  fi
+  echo "killed: $T"
+  exit 0
+fi
+
+if [ "$S" = "ls" ]; then
+  if [ "$ON_HOME" = 1 ]; then
+    tmux ls 2>/dev/null || echo "no sessions"
+  else
+    setup_ssh "$PRIMARY_TARGET" "$remote_path"'command -v tmux >/dev/null || exit 1; tmux ls 2>/dev/null || echo "no sessions"'
+  fi
+  exit 0
+fi
+
+valid_session "$S"
+if [ "$ON_HOME" = 1 ]; then
+  if [ -n "${TMUX:-}" ]; then
+    tmux has-session -t "=$S" 2>/dev/null || tmux new-session -d -s "$S"
+    exec tmux switch-client -t "=$S"
+  fi
+  exec tmux new-session -A -s "$S"
+fi
+
+setup_ssh -t "$PRIMARY_TARGET" "${remote_path}exec tmux new-session -A -s '$S'"

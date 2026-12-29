@@ -1,0 +1,8 @@
+# bootstrap.sh writes the real file in .private/. Never commit a filled copy.
+# This Mac's role (mini or laptop)
+THIS_DEVICE=
+# Existing, locally verified connection selector for the other Mac
+PEER_TARGET=
+# Optional private remote editor base and Screen Sharing address
+REMOTE_ROOT=
+SCREEN_URI=

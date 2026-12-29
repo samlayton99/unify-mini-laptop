@@ -1,0 +1,29 @@
+#!/bin/bash
+# browse [url]  — open a URL in the HOME DEVICE's browser, from anywhere.
+#   browse example.org   inside a `home` session -> opens on the mini
+#   browse                       just opens/focuses the mini's browser
+# View it with screen-home (or Jump Desktop from the phone). This is the move
+# for OAuth/login flows that a headless terminal can't finish: browse <url>,
+# then screen-home to click through.
+set -euo pipefail
+
+URL="${1:-}"
+if [ -n "$URL" ]; then
+  case "$URL" in http://*|https://*) ;; *://*) echo "Use a web URL." >&2; exit 2 ;; *) URL="https://$URL" ;; esac
+fi
+
+source "$(dirname "$0")/../lib/machine.sh" || exit 2
+setup_require HOME_DEVICE || exit 2
+
+if [ "$THIS_DEVICE" = "${HOME_DEVICE:-}" ]; then
+  if [ -n "$URL" ]; then open "$URL"; else open -a Safari; fi
+  echo "opened locally — see it via screen-home"
+else
+  setup_require PRIMARY_TARGET
+  if [ -n "$URL" ]; then
+    setup_ssh "$PRIMARY_TARGET" "open $(printf '%q' "$URL")"
+  else
+    setup_ssh "$PRIMARY_TARGET" "open -a Safari"
+  fi
+  echo "opened remotely — see it via screen-home"
+fi

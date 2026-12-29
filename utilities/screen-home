@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+source "$(dirname "$0")/../lib/machine.sh"
+[ -n "$SCREEN_URI" ] || exec open -a "Screen Sharing"
+exec open "$SCREEN_URI"

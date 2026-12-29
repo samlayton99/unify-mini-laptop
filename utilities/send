@@ -1,0 +1,105 @@
+#!/bin/bash
+# Explicit one-off copies to and from Downloads.
+set -euo pipefail
+fail() { echo "send: $1" >&2; exit 1; }
+usage() { fail "use send FILE..., send --to DEVICE FILE..., send --get ITEM... or send --from DEVICE ITEM..."; }
+[ $# -ge 1 ] || usage
+source "$(dirname "$0")/../lib/machine.sh"
+
+direction=send
+device="$PEER_TARGET"
+case "$1" in
+  --from) [ $# -ge 3 ] || usage; direction=receive; device="$2"; shift 2 ;;
+  --get)  [ $# -ge 2 ] || usage; direction=receive; shift ;;
+  -h|--help) usage ;;
+  --to) [ $# -ge 3 ] || usage; device="$2"; shift 2 ;;
+  *)
+    # A glob or ordinary filename must never choose an arbitrary destination.
+    last="${!#}"
+    if [ $# -gt 1 ] && [ ! -e "$last" ] && [ ! -L "$last" ]; then
+      case "$last" in
+        mini|laptop|"$PEER_TARGET") device="$last"; set -- "${@:1:$#-1}" ;;
+      esac
+    fi ;;
+
+esac
+[ -n "$device" ] || fail "set up the other Mac first or specify a device"
+DEV="$(setup_resolve "$device")"
+
+# Use the same checks at both ends. Only NUL-delimited paths arrive on stdin.
+preflight() {
+  set -eo pipefail
+  shopt -s nocasematch
+  export LC_ALL=C
+  while IFS= read -r -d "" item; do
+    if [ "$1" = destination ]; then
+      [ ! -e "$item" ] && [ ! -L "$item" ] || return 1
+      continue
+    fi
+    find "$item" -print0 | while IFS= read -r -d "" file; do
+      case "/$file/" in */.ssh/*|*/.private/*|*/.git/*|*/.aws/*) exit 1 ;; esac
+      case "${file##*/}" in
+        .env*|.netrc*|.npmrc|.git-credentials*|*.keychain*|machine.conf) exit 1 ;;
+        id_rsa*|id_ed25519*|id_ecdsa*|id_dsa*|known_hosts*|authorized_keys*) exit 1 ;;
+        *.key|*.pem|*.pub|*.p12|*.pfx|*credential*|*secret*|*password*|*token*) exit 1 ;;
+      esac
+      [ ! -L "$file" ] || exit 1
+      [ ! -d "$file" ] || continue
+      [ -f "$file" ] || exit 1
+      if grep -aEq -- "-----BEGIN [A-Z0-9 ]*KEY( BLOCK)?-----|---- BEGIN SSH[2] PUBLIC KEY ----|^(ssh-|ecdsa-|sk-ssh-)[^ ]+ AAAA" "$file"; then
+        exit 1
+      elif [ "$?" != 1 ]; then
+        exit 1
+      fi
+    done || return 1
+  done
+}
+
+names=()
+files=()
+for f in "$@"; do
+  if [ "$direction" = send ]; then
+    f="${f%/}"
+    case "/$f/" in */../*) fail "use a direct file or folder path" ;; esac
+    name="${f##*/}"
+    # Prefix relative names so neither options nor colons select a remote source.
+    case "$f" in /*) files+=("$f") ;; *) files+=("./$f") ;; esac
+  else
+    name="$f"
+  fi
+  case "$name" in ''|.|..|*/*) fail "use names directly in Downloads" ;; esac
+  for prior in "${names[@]-}"; do
+    [ "$prior" != "$name" ] || fail "choose items with distinct names"
+  done
+  names+=("$name")
+done
+
+dest="$HOME/Downloads"
+if [ "$direction" = receive ]; then
+  [ -d "$dest" ] && [ ! -L "$dest" ] || fail "Downloads unavailable"
+  printf './%s\0' "${names[@]}" | (cd "$dest" && preflight destination) || fail "item already in Downloads"
+  peer_mode=source
+else
+  printf '%s\0' "${files[@]}" | preflight source 2>/dev/null ||
+    fail "check for missing files, links, credentials or keys"
+  peer_mode=destination
+fi
+
+# Only fixed code and the mode go into the command. No user paths are interpolated.
+printf -v probe '%q' "$(declare -f preflight); preflight $peer_mode"
+printf './%s\0' "${names[@]}" |
+  setup_ssh "$DEV" "[ ! -L Downloads ] && cd Downloads && bash -c $probe" 2>/dev/null ||
+  fail "check the other Mac, Downloads access, existing items or private files"
+
+transfer=(rsync -rpt --ignore-existing -e "ssh ${LINK_OPTIONS[*]}")
+if [ "$direction" = receive ]; then
+  printf './%s\0' "${names[@]}" | "${transfer[@]}" --from0 --files-from=- \
+    "$DEV:Downloads/" "$dest/" 2>/dev/null || fail "could not receive items"
+  for name in "${names[@]}"; do
+    [ -e "$dest/$name" ] || fail "missing or unsupported item"
+  done
+  echo "Received $# item(s) in Downloads."
+else
+  "${transfer[@]}" "${files[@]}" "$DEV:Downloads/" 2>/dev/null || fail "could not send items"
+  echo "Sent $# item(s) to Downloads."
+fi

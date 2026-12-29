@@ -1,0 +1,105 @@
+#!/bin/bash
+# runon — detached tmux jobs on the mini, with private logs.
+#   runon [device] -- <cmd...>       start a job now
+#   runon status                     fleet stats and running jobs
+#   runon [device] jobs              running and recently finished windows
+#   runon [device] tail [job-id]     follow a log (default newest)
+#   runon [device] logs <job-id>     show the last 100 lines
+#   runon deploy NAME [--daily HH:MM | --every MIN] [--allow-mcp] -- <cmd...>
+#   runon start|pause|resume NAME    manage a saved command
+#   runon list [--json]              show saved commands without arguments
+#   runon trigger NAME               start an explicitly enabled MCP job
+set -euo pipefail
+umask 077
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+[ $# -ge 1 ] || usage
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/lib/machine.sh"
+
+# Keep the original device form. With no device, run on the mini.
+DEV=""
+case "$1" in
+  _local) shift ;;
+  _named|_tick) ;;
+  status|jobs|logs|tail|--|deploy|start|pause|resume|list|trigger)
+    if [ "$THIS_DEVICE" != "$HOME_DEVICE" ]; then
+      setup_require PRIMARY_TARGET
+      DEV="$(setup_resolve "$PRIMARY_TARGET")"
+    fi ;;
+  *) DEV="$(setup_resolve "$1")"; shift ;;
+esac
+[ $# -ge 1 ] || usage
+target() {
+  if [ -n "$DEV" ]; then setup_ssh "$DEV" "$1"; else bash -c "$1"; fi
+}
+
+case "$1" in
+  status|jobs)
+    [ $# -eq 1 ] || usage
+    if [ "$1" = status ]; then "$ROOT/utilities/fleet"; echo; echo "jobs on mini:"; fi
+    target 'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; tmux list-windows -t jobs -F "#{window_name}  (#{pane_current_command})" 2>/dev/null || echo "none"'
+    exit 0 ;;
+  tail|logs)
+    JOB="${2:-}"
+    [ $# -le 2 ] && [[ "$JOB" =~ ^[A-Za-z0-9_-]*$ ]] || usage
+    MODE=-f
+    if [ "$1" = logs ]; then [ -n "$JOB" ] || usage; MODE="-n 100"; fi
+    CMD='J="'"$JOB"'"; [ -n "$J" ] || J=$(ls -t ~/.runon/logs 2>/dev/null | head -1 | sed "s/\.log$//"); [ -n "$J" ] || { echo "no runon logs"; exit 1; }; echo "== $J =="; tail '"$MODE"' ~/.runon/logs/"$J".log'
+    if [ "$MODE" = -f ] && [ -n "$DEV" ]; then setup_ssh -t "$DEV" "$CMD"; else target "$CMD"; fi
+    exit 0 ;;
+  deploy|start|pause|resume|list|trigger|_tick|_deploy)
+    # Only deploy carries arbitrary arguments. Trigger accepts a name alone.
+    case "$1" in
+      deploy|_deploy) ;;
+      list) [ $# -eq 1 ] || { [ $# -eq 2 ] && [ "$2" = --json ]; } || usage ;;
+      *) [ $# -eq 2 ] && [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || usage ;;
+    esac
+    if [ -n "$DEV" ]; then
+      REMOTE='"$HOME/.local/share/unify-mini-laptop/current/utilities/runon" _local'
+      if [ "$1" = deploy ]; then
+        shift
+        printf '%s\0' "$@" | setup_ssh "$DEV" "$REMOTE _deploy"
+      else
+        setup_ssh "$DEV" "$REMOTE $*"
+      fi
+      exit 0
+    fi
+    exec "$UNIFY_PYTHON" -IB "$ROOT/lib/schedule.py" "$@" ;;
+  --|_named) ACTION="$1"; shift ;;
+  *) usage ;;
+esac
+
+[ $# -ge 1 ] || usage
+ID="j$(date +%y%m%d-%H%M%S)-$$-$RANDOM"
+# Preserve a single shell command for legacy calls. Saved commands and
+# multi-argument calls always keep arguments literal.
+if [ "$ACTION" = -- ] && [ "$#" -eq 1 ]; then
+  CMD="$1"
+else
+  printf -v CMD '%q ' "$@"
+  if [ "$ACTION" = _named ]; then
+    CMD="cd ~/.runon/workspace || exit 1
+exec -- $CMD"
+  fi
+fi
+
+# Ship the command and runner as scripts. Background QoS on macOS, nice
+# elsewhere. Windows linger ten minutes to show recent completions.
+target "umask 077; [ ! -L ~/.runon ] && [ ! -L ~/.runon/logs ] && [ ! -L ~/.runon/workspace ] && mkdir -p ~/.runon/logs ~/.runon/workspace && chmod 700 ~/.runon ~/.runon/logs ~/.runon/workspace && set -C && cat > ~/.runon/$ID.sh" <<EOF
+cd ~
+$CMD
+EOF
+target "umask 077; set -C; cat > ~/.runon/$ID.run.sh" <<EOF
+umask 077
+export PATH="\$PATH:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+QOS="nice -n19"; command -v taskpolicy >/dev/null 2>&1 && QOS="taskpolicy -b"
+\$QOS bash ~/.runon/$ID.sh > ~/.runon/logs/$ID.log 2>&1
+code=\$?
+echo "[runon] exit=\$code \$(date)" >> ~/.runon/logs/$ID.log
+echo "\$code" > ~/.runon/$ID.exit
+sleep 600
+EOF
+target "export PATH=\"\$PATH:/opt/homebrew/bin:/usr/local/bin\"; tmux has-session -t jobs 2>/dev/null || tmux new-session -d -s jobs -n keep; tmux new-window -d -t jobs -n $ID 'bash ~/.runon/$ID.run.sh'"
+if [ "$ACTION" = _named ]; then echo "$ID"; exit 0; fi
+echo "started $ID   log: ~/.runon/logs/$ID.log"
+echo "watch: runon tail $ID"
